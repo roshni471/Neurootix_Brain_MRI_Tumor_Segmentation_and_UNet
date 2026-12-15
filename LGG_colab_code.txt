@@ -1,0 +1,196 @@
+import os, glob, random
+import numpy as np, pandas as pd, cv2
+import matplotlib.pyplot as plt
+import torch, torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+
+SEED = 42
+random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+DATA_DIR   = os.environ.get("LGG_DIR", "/kaggle/input")
+EPOCHS     = int(os.environ.get("LGG_EPOCHS", 30))
+BATCH_SIZE = 16
+print("Device:", device)
+
+def find_masks(folder):
+    return sorted(glob.glob(os.path.join(folder, "**", "*_mask.tif"), recursive=True))
+
+mask_paths = find_masks(DATA_DIR)
+if not mask_paths:                       # e.g. Google Colab: download the dataset first
+    import kagglehub
+    DATA_DIR = kagglehub.dataset_download("mateuszbuda/lgg-mri-segmentation")
+    mask_paths = find_masks(DATA_DIR)
+assert mask_paths, "No data found. Add the dataset to the notebook first."
+
+rows = []
+for m in mask_paths:
+    rows.append({"patient": os.path.basename(os.path.dirname(m)),
+                 "image": m.replace("_mask.tif", ".tif"),
+                 "mask": m,
+                 "has_tumor": int(cv2.imread(m, cv2.IMREAD_GRAYSCALE).max() > 0)})
+# the Kaggle upload can contain the same folder twice, so drop duplicates
+df = pd.DataFrame(rows).drop_duplicates(subset=["patient", "image"], keep="first")
+df["name"] = df["image"].map(os.path.basename)
+df = df.drop_duplicates(subset="name").reset_index(drop=True)
+
+print("Patients:", df.patient.nunique(), "| Slices:", len(df))
+print("With tumor:", df.has_tumor.sum(), "| Empty:", (df.has_tumor == 0).sum())
+
+patients = sorted(df.patient.unique())
+random.Random(SEED).shuffle(patients)
+n = len(patients)
+n_test = n_val = max(1, round(0.15 * n))
+
+test_df  = df[df.patient.isin(patients[:n_test])]
+val_df   = df[df.patient.isin(patients[n_test:n_test + n_val])]
+train_df = df[df.patient.isin(patients[n_test + n_val:])]
+
+pos = train_df[train_df.has_tumor == 1]
+neg = train_df[train_df.has_tumor == 0]
+neg = neg.sample(min(len(neg), len(pos)), random_state=SEED)
+train_df = pd.concat([pos, neg]).sample(frac=1, random_state=SEED)
+
+for name, d in [("Train", train_df), ("Val", val_df), ("Test", test_df)]:
+    print(f"{name:5s}: {len(d):5d} slices, {d.has_tumor.sum():5d} with tumor")
+
+class MRIDataset(Dataset):
+    def __init__(self, data, augment=False):
+        self.data = data.reset_index(drop=True)
+        self.augment = augment
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, i):
+        row = self.data.iloc[i]
+        img  = cv2.imread(row["image"], cv2.IMREAD_COLOR).astype(np.float32) / 255.0
+        mask = (cv2.imread(row["mask"], cv2.IMREAD_GRAYSCALE) > 127).astype(np.float32)
+
+        if self.augment:                       # random flips and rotation
+            if random.random() < 0.5:
+                img, mask = img[:, ::-1], mask[:, ::-1]
+            if random.random() < 0.5:
+                img, mask = img[::-1], mask[::-1]
+            k = random.randint(0, 3)
+            img, mask = np.rot90(img, k), np.rot90(mask, k)
+
+        img = torch.from_numpy(img.copy()).permute(2, 0, 1)
+        mask = torch.from_numpy(mask.copy()).unsqueeze(0)
+        return img, mask
+
+train_loader = DataLoader(MRIDataset(train_df, augment=True), BATCH_SIZE, shuffle=True, num_workers=2)
+val_loader   = DataLoader(MRIDataset(val_df),  BATCH_SIZE, num_workers=2)
+test_loader  = DataLoader(MRIDataset(test_df), BATCH_SIZE, num_workers=2)
+
+def conv_block(in_ch, out_ch):
+    return nn.Sequential(
+        nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False), nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True),
+        nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False), nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True))
+
+class UNet(nn.Module):
+    def __init__(self, b=32):
+        super().__init__()
+        self.pool = nn.MaxPool2d(2)
+        self.e1, self.e2 = conv_block(3, b), conv_block(b, b*2)
+        self.e3, self.e4 = conv_block(b*2, b*4), conv_block(b*4, b*8)
+        self.middle = conv_block(b*8, b*16)
+        self.u4, self.d4 = nn.ConvTranspose2d(b*16, b*8, 2, 2), conv_block(b*16, b*8)
+        self.u3, self.d3 = nn.ConvTranspose2d(b*8, b*4, 2, 2),  conv_block(b*8, b*4)
+        self.u2, self.d2 = nn.ConvTranspose2d(b*4, b*2, 2, 2),  conv_block(b*4, b*2)
+        self.u1, self.d1 = nn.ConvTranspose2d(b*2, b, 2, 2),    conv_block(b*2, b)
+        self.out = nn.Conv2d(b, 1, 1)
+
+    def forward(self, x):
+        e1 = self.e1(x)
+        e2 = self.e2(self.pool(e1))
+        e3 = self.e3(self.pool(e2))
+        e4 = self.e4(self.pool(e3))
+        m  = self.middle(self.pool(e4))
+        d4 = self.d4(torch.cat([self.u4(m),  e4], 1))
+        d3 = self.d3(torch.cat([self.u3(d4), e3], 1))
+        d2 = self.d2(torch.cat([self.u2(d3), e2], 1))
+        d1 = self.d1(torch.cat([self.u1(d2), e1], 1))
+        return self.out(d1)
+
+model = UNet().to(device)
+print("Parameters:", sum(p.numel() for p in model.parameters()))
+
+bce = nn.BCEWithLogitsLoss()
+
+def loss_fn(logits, target):
+    prob = torch.sigmoid(logits)
+    inter = (prob * target).sum()
+    dice = (2 * inter + 1) / (prob.sum() + target.sum() + 1)
+    return bce(logits, target) + (1 - dice)
+
+@torch.no_grad()
+def evaluate(loader):
+    model.eval()
+    tp = fp = fn = 0
+    per_slice = []                       # (dice, iou) of slices that contain tumor
+    for img, mask in loader:
+        mask = mask.to(device)
+        pred = (torch.sigmoid(model(img.to(device))) > 0.5).float()
+        inter = (pred * mask).sum((1, 2, 3))
+        p, t = pred.sum((1, 2, 3)), mask.sum((1, 2, 3))
+        tp += inter.sum().item()
+        fp += (p - inter).sum().item()
+        fn += (t - inter).sum().item()
+        for i, a, b in zip(inter.tolist(), p.tolist(), t.tolist()):
+            if b > 0:
+                per_slice.append((2*i / (a+b), i / (a+b-i)))
+    s = np.mean(per_slice, axis=0) if per_slice else (0, 0)
+    return {"dice": 2*tp / (2*tp+fp+fn+1e-7), "iou": tp / (tp+fp+fn+1e-7),
+            "tumor_slice_dice": float(s[0]), "tumor_slice_iou": float(s[1])}
+
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=4)
+history, best = [], -1
+
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    total = 0
+    for img, mask in train_loader:
+        img, mask = img.to(device), mask.to(device)
+        optimizer.zero_grad()
+        loss = loss_fn(model(img), mask)
+        loss.backward()
+        optimizer.step()
+        total += loss.item() * len(img)
+
+    val = evaluate(val_loader)
+    scheduler.step(val["dice"])
+    history.append((total / len(train_df), val["dice"]))
+    if val["dice"] > best:
+        best = val["dice"]
+        torch.save(model.state_dict(), "best_unet.pth")
+    print(f"Epoch {epoch:2d} | loss {history[-1][0]:.4f} | val Dice {val['dice']:.4f}")
+
+loss_hist, dice_hist = zip(*history)
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+ax[0].plot(loss_hist); ax[0].set_title("Training loss"); ax[0].set_xlabel("epoch")
+ax[1].plot(dice_hist); ax[1].set_title("Validation Dice"); ax[1].set_xlabel("epoch")
+plt.tight_layout(); plt.savefig("training_curves.png", dpi=150); plt.show()
+
+model.load_state_dict(torch.load("best_unet.pth", map_location=device))
+r = evaluate(test_loader)
+print(f"Overall      -> Dice: {r['dice']:.4f} | IoU: {r['iou']:.4f}")
+print(f"Tumor slices -> Dice: {r['tumor_slice_dice']:.4f} | IoU: {r['tumor_slice_iou']:.4f}")
+
+tumor_test = test_df[test_df.has_tumor == 1]
+samples = tumor_test.sample(min(5, len(tumor_test)), random_state=SEED)
+ds = MRIDataset(samples)
+
+fig, axes = plt.subplots(len(ds), 3, figsize=(9, 3 * len(ds)), squeeze=False)
+model.eval()
+for i in range(len(ds)):
+    img, mask = ds[i]
+    with torch.no_grad():
+        pred = (torch.sigmoid(model(img[None].to(device)))[0, 0] > 0.5).cpu().numpy()
+    gt = mask[0].numpy()
+    d = 2 * (pred * gt).sum() / (pred.sum() + gt.sum() + 1e-7)
+    rgb = img.permute(1, 2, 0).numpy()[..., ::-1]     # BGR -> RGB
+    for ax, pic, title in zip(axes[i], [rgb, gt, pred], ["MRI", "Ground Truth", f"Predicted (Dice {d:.2f})"]):
+        ax.imshow(pic, cmap="gray", vmin=0, vmax=1); ax.set_title(title); ax.axis("off")
+plt.tight_layout(); plt.savefig("predictions.png", dpi=150); plt.show()
